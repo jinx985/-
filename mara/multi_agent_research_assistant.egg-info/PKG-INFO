@@ -1,0 +1,159 @@
+Metadata-Version: 2.4
+Name: multi-agent-research-assistant
+Version: 1.1.0
+Summary: Supervisor + 3 worker 的研究助手，基于 LangGraph 状态机
+License: MIT
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: langgraph>=0.2
+Requires-Dist: langchain-core>=0.3
+Requires-Dist: langchain-openai>=0.2
+Requires-Dist: requests>=2.31
+Requires-Dist: beautifulsoup4>=4.12
+Requires-Dist: fastapi>=0.115
+Requires-Dist: uvicorn>=0.30
+Requires-Dist: python-dotenv>=1.0
+Provides-Extra: ddg
+Requires-Dist: duckduckgo-search>=6.0; extra == "ddg"
+Provides-Extra: ui
+Requires-Dist: gradio>=4.0; extra == "ui"
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0; extra == "dev"
+Requires-Dist: pytest-cov>=5.0; extra == "dev"
+Requires-Dist: httpx>=0.27; extra == "dev"
+Dynamic: license-file
+
+# 多智能体研究助手
+
+输入一个研究主题，自动拆成几条检索式，检索、分析、撰写，最后得到一份带来源的 Markdown 报告。
+编排用 LangGraph 的状态机，模型走任意 OpenAI 兼容接口。
+
+## 工作方式
+
+```
+supervisor   拆检索式，每轮判断下一步（done 就结束）
+   │
+   ├─▶ search    调搜索引擎、按 URL 去重、拼材料
+   ├─▶ analyst   提炼关键发现、分歧点、信息缺口
+   └─▶ writer    写报告
+```
+
+三个 worker 执行完都回到 supervisor，由它决定继续还是收工。
+
+- **supervisor**：只在开头调用一次模型，把主题拆成最多 3 条检索式；之后每轮只根据状态字段决定下一步，不再花 token 让模型"决定"下一步。
+- **search**：把检索式逐条丢给搜索引擎，按 URL 去重，取前若干条拼成材料。这个节点不调用模型。
+- **analyst**：从材料里提炼关键发现、分歧点、信息缺口。
+- **writer**：基于材料和分析写报告，明确要求不编造材料里没有的数字。
+
+## 快速开始
+
+```bash
+git clone https://github.com/jinx985/multi-agent-research-assistant.git
+cd multi-agent-research-assistant
+
+python -m venv .venv
+.venv\Scripts\activate          # Linux / macOS: source .venv/bin/activate
+pip install -e ".[ui,ddg,dev]"  # 只跑命令行可以去掉 ui
+
+cp .env.example .env            # 填 OPENAI_API_KEY / OPENAI_BASE_URL / MODEL_NAME
+python scripts/check_env.py     # 模型和搜索各测一次
+```
+
+### 命令行
+
+```bash
+python -m app.main -t "国产大模型在教育行业的落地情况"
+python -m app.main -t "..." -m deepseek-chat --quiet   # 只看最终报告
+```
+
+### 网页界面
+
+```bash
+python -m app.gradio_app     # http://127.0.0.1:7860
+```
+
+### HTTP 接口
+
+```bash
+uvicorn app.api:app --reload --port 8000
+curl -X POST http://127.0.0.1:8000/research \
+  -H "Content-Type: application/json" \
+  -d '{"topic": "国产大模型在教育行业的落地情况"}'
+```
+
+## 配置
+
+都放在 `.env`，代码统一从 `app/config.py` 读。
+
+| 变量 | 必填 | 说明 |
+|---|---|---|
+| `OPENAI_API_KEY` | 是 | 任意 OpenAI 兼容服务的 Key；本地 Ollama 随便填 |
+| `OPENAI_BASE_URL` | 否 | 留空走 OpenAI 官方，填上可切 DeepSeek / 智谱 / 千问 / Ollama |
+| `MODEL_NAME` | 是 | 与上面的服务对应，如 `deepseek-chat`、`glm-4-flash`、`qwen-plus` |
+| `TAVILY_API_KEY` | 否 | 有免费额度，配了之后检索质量明显好于抓网页 |
+| `MAX_SUB_TASKS` | 否 | 拆几条检索式，默认 3 |
+| `MAX_ATTEMPTS` | 否 | 每个步骤最多尝试几次，默认 2 |
+| `RECURSION_LIMIT` | 否 | 状态机步数上限，默认 30 |
+
+## 项目结构
+
+```
+app/
+├── config.py          运行参数，集中读取环境变量
+├── state.py           共享状态 ResearchState + 失败计数
+├── graph.py           状态图装配（四个节点、路由边）
+├── main.py            run_research 与命令行入口
+├── api.py             FastAPI 接口
+├── gradio_app.py      Gradio 界面
+├── llm.py             模型工厂（任意 OpenAI 兼容服务）
+├── agents/
+│   ├── supervisor.py  拆检索式 + 路由
+│   ├── search_agent.py 调搜索工具、去重、拼材料
+│   ├── analyst_agent.py 提炼发现
+│   └── writer_agent.py 写报告
+└── tools/search.py    Tavily → Bing → DuckDuckGo 三级降级
+scripts/check_env.py   配置自检
+tests/                 pytest 用例，全部离线运行
+```
+
+## 几个实现上的取舍
+
+**路由只在一个地方判断。** `supervisor.next_step` 根据状态字段返回下一步，节点本身不写 `current_step`。加角色时只改这一处。
+
+**规划只做一次。** 早期版本每一轮都调模型问"下一步干嘛"，然后把模型输出丢掉、照样按 `if` 分支走。现在规划结果存在 `sub_tasks` 里复用，一次任务只花 1 次规划调用。
+
+**检索节点不调用模型。** 搜索是确定性的工具调用，让模型决定搜什么词，等于在两次模型调用之间夹一次可能超时的网络请求。检索式由 supervisor 规划好，这里只负责执行和去重。
+
+**每个步骤有重试上限。** 节点失败会记一次 `attempts`，到上限后 supervisor 直接跳过该步骤并写占位文案。没有这个上限，失败节点会被反复排回队列，一路撞到 `recursion_limit` 才报错。
+
+## 已知限制
+
+- **Bing 是解析网页**，没有免费官方 API。Bing 改前端结构就会失效，那时只能靠 Tavily 或 DuckDuckGo。
+- **DuckDuckGo 需要额外装** `pip install -e ".[ddg]"`，没装时这个引擎会被直接跳过。
+- **串行执行**。多条检索式一条一条跑，没有并发；单次任务通常 20~60 秒，取决于网络和模型速度。
+- **没有缓存和持久化**，同一个主题跑两次就是两次完整调用。
+- **只做一轮检索**。没有"检索完发现材料不够再补搜"的循环。
+- **报告质量取决于模型**，小模型在"别编数字"这条要求上不一定听话。
+
+## 测试
+
+```bash
+pytest
+```
+
+全部用例离线运行：模型用 `tests/fakes.py` 里的假对象替换，检索用固定结果替换，不需要 Key，也不发网络请求。覆盖路由顺序、搜索降级、去重、各节点的失败降级和整条流水线。
+
+## 改动记录
+
+**v1.1**
+- 修复 `stream` 之后又 `invoke` 一次导致整条流程执行两遍、模型费用翻倍的问题
+- 修复检索/分析失败后重试分支不推进状态、反复排队直到 `recursion_limit` 的问题
+- supervisor 的模型调用从每轮一次降为整个任务一次
+- 检索节点改为纯工具编排，去掉无效的 tool 调用回灌
+- 重写测试：原来的用例引用了不存在的函数，实际跑不起来
+- 删掉打印固定文案的 `demo.py` 和与代码不符的设计文档
+
+## License
+
+MIT，见 [LICENSE](LICENSE)。
